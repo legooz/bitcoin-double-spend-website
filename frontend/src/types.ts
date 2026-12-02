@@ -11,6 +11,8 @@ export interface TransactionOutput {
   addresses: (string | null)[];
 }
 
+export type TimeSource = 'first_seen' | 'block' | 'observed';
+
 export interface TransactionSummary {
   txid: string;
   confirmations: number;
@@ -23,12 +25,15 @@ export interface TransactionSummary {
   probability: number;
   is_coinbase: boolean;
   label: string | null;
+  time_source?: TimeSource;
 }
 
 export interface ProbabilityUpdate {
   confirmations: number;
   probability: number;
   elapsed_time: number;
+  time_source?: TimeSource;
+  time_origin?: number | null;
 }
 
 export interface ProbabilityPoint {

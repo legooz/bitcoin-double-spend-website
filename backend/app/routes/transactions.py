@@ -12,6 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSock
 
 from app.models import HistoryResponse, SampleTransaction, TransactionSummary
 from app.sources.base import BitcoinSource
+from app.sources.errors import BitcoinDataUnavailable
 
 router = APIRouter()
 
@@ -112,3 +113,5 @@ async def probability_ws(websocket: WebSocket, txid: str, alpha: float = 0.15) -
     except WebSocketDisconnect:
         # Client navigated away; nothing to clean up thanks to per-connection state.
         pass
+    except BitcoinDataUnavailable:
+        await websocket.close(code=1013, reason="Bitcoin data temporarily unavailable.")

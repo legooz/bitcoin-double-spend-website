@@ -34,6 +34,10 @@ class Settings(BaseSettings):
     # Esplora / mempool.space REST API base (used when data_source == "esplora").
     # mempool.space and blockstream.info both serve this same API.
     esplora_base_url: str = "https://mempool.space/api"
+    esplora_fallback_base_url: str = "https://blockstream.info/api"
+    esplora_connect_timeout_seconds: float = 3.0
+    esplora_read_timeout_seconds: float = 10.0
+    esplora_cooldown_seconds: float = 60.0
 
     # Demo-mode tuning: how fast simulated blocks arrive and when to stop.
     demo_block_seconds: float = 12.0

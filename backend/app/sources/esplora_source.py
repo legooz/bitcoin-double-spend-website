@@ -17,8 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import bisect
+import logging
 import time
-from typing import AsyncIterator, Callable
+from collections import OrderedDict
+from typing import Any, AsyncIterator, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -29,12 +32,16 @@ from app.models import (
     ProbabilityPoint,
     ProbabilityUpdate,
     SampleTransaction,
+    TimeSource,
     TransactionInput,
     TransactionOutput,
     TransactionSummary,
 )
 from app.probability.equations import double_spend_probability
 from app.probability.lttb import choose_threshold, downsample
+from app.sources.errors import BitcoinDataUnavailable
+
+logger = logging.getLogger(__name__)
 
 _SATS_PER_BTC = 100_000_000
 _AVG_BLOCK_SECONDS = 600
@@ -54,43 +61,180 @@ _FIRST_5H_STEP_SECONDS = 5  # fine resolution through the decay region
 # is small enough to count as "approximately 0" while still letting the decay
 # curve run a few confirmations further than a coarser cutoff would.
 _NEGLIGIBLE_PROBABILITY = 1e-10
+_TIME_ANCHOR_TTL_SECONDS = 24 * 3600
+_TIME_ANCHOR_CACHE_SIZE = 2048
+
+
+def _nonnegative_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def _transaction_payload(data: Any, txid: str) -> dict:
+    """Reject invalid upstream shapes before they can become API 500s."""
+    if not isinstance(data, dict) or data.get("txid") != txid:
+        raise ValueError("Invalid transaction response")
+    status = data.get("status")
+    if not isinstance(status, dict) or not isinstance(status.get("confirmed"), bool):
+        raise ValueError("Invalid transaction status")
+    if status["confirmed"] and not (
+        _nonnegative_int(status.get("block_height"))
+        and _nonnegative_int(status.get("block_time"))
+        and isinstance(status.get("block_hash"), str)
+    ):
+        raise ValueError("Invalid confirmed transaction status")
+    vin, vout = data.get("vin"), data.get("vout")
+    if not isinstance(vin, list) or not isinstance(vout, list):
+        raise ValueError("Invalid transaction inputs or outputs")
+    outputs = list(vout)
+    for entry in vin:
+        if not isinstance(entry, dict):
+            raise ValueError("Invalid transaction input")
+        prevout = entry.get("prevout")
+        if prevout is not None:
+            outputs.append(prevout)
+    for output in outputs:
+        if not isinstance(output, dict) or not _nonnegative_int(output.get("value")):
+            raise ValueError("Invalid transaction output value")
+        if output.get("scriptpubkey_address") is not None and not isinstance(output["scriptpubkey_address"], str):
+            raise ValueError("Invalid transaction output address")
+    return data
+
+
+def _txid_list(data: Any) -> list[str]:
+    if not isinstance(data, list) or not all(isinstance(txid, str) for txid in data):
+        raise ValueError("Invalid transaction id list")
+    return data
+
+
+def _recent_transactions(data: Any) -> list[dict]:
+    if not isinstance(data, list) or not all(
+        isinstance(tx, dict) and isinstance(tx.get("txid"), str) for tx in data
+    ):
+        raise ValueError("Invalid recent transactions")
+    return data
+
+
+def _block_page(data: Any, last_height: int) -> list[dict]:
+    if not isinstance(data, list) or not all(
+        isinstance(block, dict)
+        and _nonnegative_int(block.get("height"))
+        and block["height"] <= last_height
+        and _nonnegative_int(block.get("timestamp"))
+        for block in data
+    ):
+        raise ValueError("Invalid block page")
+    return data
 
 
 class EsploraSource:
     def __init__(self, settings: Settings) -> None:
         self._base = settings.esplora_base_url.rstrip("/")
-        self._client = httpx.AsyncClient(timeout=20.0)
+        self._bases = list(dict.fromkeys(
+            base.strip().rstrip("/")
+            for base in (settings.esplora_base_url, settings.esplora_fallback_base_url)
+            if base.strip()
+        ))
+        self._active_base = self._base
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(
+            settings.esplora_read_timeout_seconds,
+            connect=settings.esplora_connect_timeout_seconds,
+        ))
+        self._cooldown_seconds = settings.esplora_cooldown_seconds
+        self._unavailable_until: dict[str, float] = {}
         self._pool_cache: tuple[dict, float] | None = None
+        # Process-local and bounded. The provenance makes this honest about
+        # observation time when no provider knows the broadcast timestamp.
+        self._time_anchors: OrderedDict[str, tuple[int, TimeSource, float]] = OrderedDict()
 
     async def aclose(self) -> None:
         await self._client.aclose()
 
     # --- HTTP helpers -------------------------------------------------------
 
-    async def _get_json(self, path: str):
-        response = await self._client.get(f"{self._base}{path}")
-        if response.status_code == 404:
+    async def _request(self, path: str, parse: Callable[[httpx.Response], Any], *, optional: bool = False):
+        bases = self._bases
+        if optional:
+            # These extensions are not part of Esplora. In particular, never
+            # ask Blockstream for /v1 routes or hold up its working fallback.
+            host = urlsplit(self._active_base).hostname or ""
+            if host != "mempool.space" and not host.endswith(".mempool.space"):
+                return None
+            bases = [self._active_base]
+        not_found = False
+        for base in bases:
+            if self._unavailable_until.get(base, 0) > time.monotonic():
+                continue
+            try:
+                options = {"timeout": httpx.Timeout(2.0, connect=2.0)} if optional else {}
+                response = await self._client.get(f"{base}{path}", **options)
+                if response.status_code == 404:
+                    # Mempools differ. A transaction absent from one provider
+                    # can still be present at the provider that supplied a sample.
+                    if path.startswith("/tx/") and not optional:
+                        not_found = True
+                        continue
+                    return None
+                response.raise_for_status()
+                result = parse(response)
+            except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
+                self._unavailable_until[base] = time.monotonic() + self._cooldown_seconds
+                logger.warning("Bitcoin provider %s unavailable (%s)", urlsplit(base).hostname, type(exc).__name__)
+                continue
+            self._unavailable_until.pop(base, None)
+            if not optional:
+                self._active_base = base
+            return result
+        if optional or not_found:
             return None
-        response.raise_for_status()
-        return response.json()
+        raise BitcoinDataUnavailable("Bitcoin data providers are temporarily unavailable. Please try again shortly.")
 
-    async def _get_text(self, path: str) -> str:
-        response = await self._client.get(f"{self._base}{path}")
-        response.raise_for_status()
-        return response.text.strip()
+    async def _get_json(self, path: str, validate: Callable[[Any], Any] | None = None, *, optional: bool = False):
+        def parse(response: httpx.Response):
+            data = response.json()
+            if validate is not None:
+                return validate(data)
+            if not isinstance(data, (dict, list)):
+                raise ValueError("Invalid JSON response")
+            return data
+        return await self._request(path, parse, optional=optional)
+
+    async def _get_text(self, path: str, *, integer: bool = False) -> str:
+        def parse(response: httpx.Response) -> str:
+            text = response.text.strip()
+            if not text or "<" in text or (integer and not text.isdecimal()):
+                raise ValueError("Invalid text response")
+            return text
+        result = await self._request(path, parse)
+        if result is None:
+            raise BitcoinDataUnavailable("Bitcoin block data is temporarily unavailable.")
+        return result
 
     async def _tip_height(self) -> int:
-        return int(await self._get_text("/blocks/tip/height"))
+        return int(await self._get_text("/blocks/tip/height", integer=True))
 
-    async def _first_seen(self, txid: str) -> int:
-        # mempool.space extension; fall back to "now" so other providers still work.
-        try:
-            data = await self._get_json(f"/v1/transaction-times?txId[]={txid}")
-            if data and data[0]:
-                return int(data[0])
-        except Exception:  # noqa: BLE001
-            pass
-        return int(time.time())
+    async def _time_anchor(self, txid: str, block_time: int | None) -> tuple[int, TimeSource]:
+        cached = self._time_anchors.get(txid)
+        if cached is not None and cached[2] > time.monotonic():
+            self._time_anchors.move_to_end(txid)
+            return cached[0], cached[1]
+
+        def validate(data: Any) -> list[int]:
+            if not isinstance(data, list) or not all(_nonnegative_int(stamp) for stamp in data):
+                raise ValueError("Invalid first-seen timestamps")
+            return data
+
+        data = await self._get_json(f"/v1/transaction-times?txId[]={txid}", validate, optional=True)
+        if data and data[0]:
+            stamp, source = data[0], "first_seen"
+        elif block_time is not None:
+            stamp, source = block_time, "block"
+        else:
+            stamp, source = int(time.time()), "observed"
+        self._time_anchors[txid] = (stamp, source, time.monotonic() + _TIME_ANCHOR_TTL_SECONDS)
+        self._time_anchors.move_to_end(txid)
+        while len(self._time_anchors) > _TIME_ANCHOR_CACHE_SIZE:
+            self._time_anchors.popitem(last=False)
+        return stamp, source
 
     # --- BitcoinSource interface -------------------------------------------
 
@@ -102,16 +246,10 @@ class EsploraSource:
     async def sample_mempool_txid(self) -> str | None:
         # Prefer a recently-broadcast transaction (first-seen ~now) so the live
         # decay starts fresh, rather than an old stuck low-fee transaction.
-        try:
-            recent = await self._get_json("/mempool/recent")
-            if recent:
-                return recent[0]["txid"]
-        except Exception:  # noqa: BLE001
-            pass
-        try:
-            txids = await self._get_json("/mempool/txids")
-        except Exception:  # noqa: BLE001
-            return None
+        recent = await self._get_json("/mempool/recent", _recent_transactions)
+        if recent:
+            return recent[0]["txid"]
+        txids = await self._get_json("/mempool/txids", _txid_list)
         return txids[0] if txids else None
 
     async def largest_mining_pool(self) -> dict | None:
@@ -119,46 +257,48 @@ class EsploraSource:
         now = time.time()
         if self._pool_cache and now - self._pool_cache[1] < _POOL_TTL_SECONDS:
             return self._pool_cache[0]
-        try:
-            data = await self._get_json("/v1/mining/pools/1w")
+        def validate(data: Any) -> dict:
+            if not isinstance(data, dict) or not isinstance(data.get("pools"), list) or not data["pools"]:
+                raise ValueError("Invalid mining pools")
             pools = data["pools"]
+            if not all(isinstance(pool, dict) and isinstance(pool.get("name"), str)
+                       and _nonnegative_int(pool.get("blockCount")) for pool in pools):
+                raise ValueError("Invalid mining pool data")
             total = data.get("blockCount") or sum(p["blockCount"] for p in pools)
+            if not _nonnegative_int(total) or total <= 0:
+                raise ValueError("Invalid mining block count")
             top = max(pools, key=lambda p: p["blockCount"])
-            result = {"name": top["name"], "share": top["blockCount"] / total}
+            if top["blockCount"] > total:
+                raise ValueError("Invalid mining pool share")
+            return {"name": top["name"], "share": top["blockCount"] / total}
+
+        result = await self._get_json("/v1/mining/pools/1w", validate, optional=True)
+        if result is not None:
             self._pool_cache = (result, now)
-            return result
-        except Exception:  # noqa: BLE001
-            # Never hide the preset; fall back to a representative value. An
-            # empty name makes the chip read "Current largest pool ≈ 25%".
-            return self._pool_cache[0] if self._pool_cache else {"name": "", "share": 0.25}
+        # No invented share and no stale value presented as current data.
+        return result
 
     async def sample_confirmed_txid(self) -> str | None:
         # First non-coinbase transaction in the tip block (recently confirmed).
-        try:
-            tip = await self._get_text("/blocks/tip/hash")
-            txids = await self._get_json(f"/block/{tip}/txids")
-            if txids and len(txids) > 1:
-                return txids[1]  # index 0 is the coinbase
-            return txids[0] if txids else None
-        except Exception:  # noqa: BLE001
-            return None
+        tip = await self._get_text("/blocks/tip/hash")
+        txids = await self._get_json(f"/block/{tip}/txids", _txid_list)
+        if txids and len(txids) > 1:
+            return txids[1]  # index 0 is the coinbase
+        return txids[0] if txids else None
 
     async def sample_settled_txid(self) -> str | None:
         # First non-coinbase transaction in the block _SETTLED_CONFIRMATIONS - 1
         # below the tip, so it has exactly the conventional "safe" depth of 6
         # confirmations (the tip block itself counts as the first).
-        try:
-            tip_height = await self._tip_height()
-            block_hash = await self._get_text(f"/block-height/{tip_height - (_SETTLED_CONFIRMATIONS - 1)}")
-            txids = await self._get_json(f"/block/{block_hash}/txids")
-            if txids and len(txids) > 1:
-                return txids[1]  # index 0 is the coinbase
-            return txids[0] if txids else None
-        except Exception:  # noqa: BLE001
-            return None
+        tip_height = await self._tip_height()
+        block_hash = await self._get_text(f"/block-height/{tip_height - (_SETTLED_CONFIRMATIONS - 1)}")
+        txids = await self._get_json(f"/block/{block_hash}/txids", _txid_list)
+        if txids and len(txids) > 1:
+            return txids[1]  # index 0 is the coinbase
+        return txids[0] if txids else None
 
     async def get_transaction(self, txid: str, alpha: float) -> TransactionSummary | None:
-        tx = await self._get_json(f"/tx/{txid}")
+        tx = await self._get_json(f"/tx/{txid}", lambda data: _transaction_payload(data, txid))
         if tx is None:
             return None
 
@@ -192,22 +332,24 @@ class EsploraSource:
             block_time = status.get("block_time", -1)
             block_height = status.get("block_height")
             tip = await self._tip_height()
-            confirmations = tip - block_height + 1 if block_height else 0
+            confirmations = max(0, tip - block_height + 1)
             blockhash = status.get("block_hash", "")
             blocktime = block_time
-            time_seen = block_time
         else:
             confirmations = 0
             blockhash = ""
-            blocktime = await self._first_seen(txid)
-            time_seen = blocktime
+            blocktime = None
+
+        time_seen, time_source = await self._time_anchor(txid, blocktime)
+        if blocktime is None:
+            blocktime = time_seen
 
         # Coinbase transactions are included too: their "double-spend" risk is the
         # chance the block is orphaned and the reward reversed, which the same
         # equation captures (it is why coinbase outputs are locked for 100 blocks).
         probability = 0.0
-        if blocktime > 0:
-            elapsed = max(0.0, time.time() - blocktime)
+        if time_seen > 0:
+            elapsed = max(0.0, time.time() - time_seen)
             probability = double_spend_probability(elapsed, confirmations, alpha)
 
         return TransactionSummary(
@@ -220,30 +362,19 @@ class EsploraSource:
             blocktime=blocktime,
             alpha=alpha,
             probability=probability,
+            time_source=time_source,
             is_coinbase=is_coinbase,
         )
 
     async def stream_probability(self, txid: str, alpha: float) -> AsyncIterator[ProbabilityUpdate]:
         summary = await self.get_transaction(txid, alpha)
-        if summary is None or summary.blocktime <= 0:
+        if summary is None or summary.time <= 0:
             return
 
-        blocktime = summary.blocktime
-        if summary.confirmations > 0:
-            # For a confirmed tx, get_transaction() anchors elapsed time to the
-            # miner-set block timestamp, which is routinely minutes off from
-            # real time. A stream that starts (or restarts after a reconnect)
-            # post-confirmation would then use a different clock base than the
-            # pre-confirmation stream did, tearing a gap or a freeze into the
-            # live graph. Prefer the mempool first-seen time, which never
-            # changes; keep the block timestamp only when the provider doesn't
-            # remember the first-seen time.
-            try:
-                data = await self._get_json(f"/v1/transaction-times?txId[]={txid}")
-                if data and data[0]:
-                    blocktime = int(data[0])
-            except Exception:  # noqa: BLE001
-                pass
+        # The cached origin survives confirmation and reconnects. Exposing it
+        # lets clients detect cache eviction or a server restart explicitly.
+        blocktime = summary.time
+        time_source = summary.time_source
         confirmations = summary.confirmations
         ticks = 0
 
@@ -254,6 +385,8 @@ class EsploraSource:
                 confirmations=confirmations,
                 probability=probability,
                 elapsed_time=elapsed,
+                time_source=time_source,
+                time_origin=blocktime,
             )
 
             if confirmations >= 100 or probability <= 1e-12:
@@ -262,14 +395,9 @@ class EsploraSource:
             # Re-check status about every 10s (20 ticks * 0.5s).
             ticks += 1
             if ticks % 20 == 0:
-                try:
-                    refreshed = await self.get_transaction(txid, alpha)
-                except Exception:  # noqa: BLE001
-                    # Transient upstream failure — likeliest right when a new
-                    # block lands and the API is busiest. Keep streaming with
-                    # the current count instead of letting the error kill the
-                    # WebSocket; the next refresh catches up.
-                    refreshed = None
+                # If every provider fails, let the API close with its retryable
+                # service-unavailable code rather than stream stale confirmations.
+                refreshed = await self.get_transaction(txid, alpha)
                 if refreshed is not None:
                     # Update the confirmation count but KEEP the original broadcast
                     # (first-seen) clock. The model's elapsed time is measured from
@@ -283,15 +411,15 @@ class EsploraSource:
     async def _block_times(self, start_height: int, count: int) -> list[int]:
         """Ascending timestamps for blocks start_height .. start_height+count-1.
 
-        Uses /v1/mining or, here, /v1/blocks/:height, which returns 15 blocks
-        ending at :height — so a handful of calls covers the first few hours.
+        Uses standard Esplora /blocks/:height, supported by both providers.
+        Pagination follows the returned heights instead of assuming page size.
         Stops at whatever contiguous run starts at start_height.
         """
         by_height: dict[int, int] = {}
         end = start_height + count - 1
         h = end
         while h >= start_height:
-            page = await self._get_json(f"/v1/blocks/{h}")
+            page = await self._get_json(f"/blocks/{h}", lambda data: _block_page(data, h))
             if not page:
                 break
             for block in page:
@@ -310,7 +438,7 @@ class EsploraSource:
     async def get_history(
         self, txid: str, alpha: float, lttb_threshold: int | None
     ) -> HistoryResponse | None:
-        tx = await self._get_json(f"/tx/{txid}")
+        tx = await self._get_json(f"/tx/{txid}", lambda data: _transaction_payload(data, txid))
         if tx is None:
             return None
         status = tx.get("status", {})

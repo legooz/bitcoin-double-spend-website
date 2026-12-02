@@ -1,5 +1,6 @@
 import { formatElapsed, formatProbability, riskLevel } from '../format';
 import type { StreamStatus } from '../hooks/useProbabilityStream';
+import type { TimeSource } from '../types';
 
 interface Props {
   probability: number;
@@ -7,6 +8,7 @@ interface Props {
   elapsed: number;
   isCoinbase: boolean;
   status: StreamStatus;
+  timeSource?: TimeSource;
 }
 
 const STATUS_LABEL: Record<StreamStatus, string> = {
@@ -17,7 +19,7 @@ const STATUS_LABEL: Record<StreamStatus, string> = {
   error: 'Disconnected',
 };
 
-export function ProbabilityCard({ probability, confirmations, elapsed, isCoinbase, status }: Props) {
+export function ProbabilityCard({ probability, confirmations, elapsed, isCoinbase, status, timeSource }: Props) {
   const risk = riskLevel(probability, confirmations, isCoinbase);
   return (
     <div className="card probability-card">
@@ -33,6 +35,12 @@ export function ProbabilityCard({ probability, confirmations, elapsed, isCoinbas
           had more time to build their competing chain. Only the arrival of a new main-chain block
           (a confirmation) pushes it back down.
         </p>
+        {timeSource === 'observed' && (
+          <p className="assumption-note" role="status">
+            The broadcast time is unavailable. Elapsed time starts when this server first observed
+            the transaction, so the estimate may understate its double-spend risk.
+          </p>
+        )}
       </div>
 
       <div className="prob-stats">
@@ -45,7 +53,7 @@ export function ProbabilityCard({ probability, confirmations, elapsed, isCoinbas
           <span className="stat-value">{confirmations}</span>
         </div>
         <div>
-          <span className="stat-label">Elapsed</span>
+          <span className="stat-label">{timeSource === 'observed' ? 'Since observed' : 'Elapsed'}</span>
           <span className="stat-value">{formatElapsed(elapsed)}</span>
         </div>
       </div>

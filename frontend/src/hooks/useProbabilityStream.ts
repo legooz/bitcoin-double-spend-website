@@ -30,6 +30,7 @@ interface StoredSnapshot {
 }
 
 const RECONNECT_DELAY_MS = 2000;
+const PROVIDER_RETRY_DELAY_MS = 60000; // match the API's upstream cooldown
 const MAX_RECONNECTS = 20; // stop retrying if the backend is truly unreachable
 const STORAGE_KEY = 'dscap:stream'; // single key; only the current stream is persisted
 const SAVE_INTERVAL_MS = 5000; // periodic backup save; beforeunload covers refresh/close
@@ -116,6 +117,8 @@ export function useProbabilityStream(txid: string | null, alpha: number, enabled
     // connection — we only reconnect for the latter.
     let lastProbability = 1;
     let sawMessage = false;
+    let timeOrigin = restored?.latest?.time_origin;
+    let timeSource = restored?.latest?.time_source;
 
     const connect = () => {
       if (cancelled) return;
@@ -130,6 +133,19 @@ export function useProbabilityStream(txid: string | null, alpha: number, enabled
         sawMessage = true;
         reconnects = 0; // a healthy connection resets the retry budget
         lastProbability = update.probability;
+        // The fallback observation clock is held in server memory. A restart
+        // or cache expiry must reset the saved graph, otherwise its monotonic
+        // append guard can freeze the chart until the new clock catches up.
+        const originChanged = timeOrigin != null && update.time_origin != null
+          && timeOrigin !== update.time_origin;
+        const observationRewound = (timeSource === 'observed' || update.time_source === 'observed')
+          && update.elapsed_time + 2 < lastElapsed.current;
+        if (originChanged || observationRewound) {
+          lastElapsed.current = -1;
+          setPoints([]);
+        }
+        timeOrigin = update.time_origin;
+        timeSource = update.time_source;
         setLatest(update);
         // Only append when the clock advanced, to keep the chart monotonic in x.
         if (update.elapsed_time > lastElapsed.current) {
@@ -144,7 +160,7 @@ export function useProbabilityStream(txid: string | null, alpha: number, enabled
           ]);
         }
       };
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (cancelled) return;
         // Legitimate end: the stream reported negligible risk (settled tx).
         if (sawMessage && lastProbability <= 1e-6) {
@@ -155,7 +171,8 @@ export function useProbabilityStream(txid: string | null, alpha: number, enabled
         if (reconnects < MAX_RECONNECTS) {
           reconnects += 1;
           setStatus('connecting');
-          reconnectTimer = setTimeout(connect, RECONNECT_DELAY_MS);
+          const delay = event.code === 1013 ? PROVIDER_RETRY_DELAY_MS : RECONNECT_DELAY_MS;
+          reconnectTimer = setTimeout(connect, delay);
         } else {
           setStatus('error');
         }

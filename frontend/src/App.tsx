@@ -224,8 +224,8 @@ export default function App() {
     try {
       const { txid } = await fetchMempoolSample();
       await load(txid, committedAlpha);
-    } catch {
-      setError('Could not fetch a live mempool transaction right now.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not fetch a live mempool transaction right now.');
       setLoading(false);
     }
   };
@@ -236,8 +236,8 @@ export default function App() {
     try {
       const { txid } = await fetchConfirmedSample();
       await load(txid, committedAlpha);
-    } catch {
-      setError('Could not fetch a recent confirmed transaction right now.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not fetch a recent confirmed transaction right now.');
       setLoading(false);
     }
   };
@@ -248,8 +248,8 @@ export default function App() {
     try {
       const { txid } = await fetchSettledSample();
       await load(txid, committedAlpha);
-    } catch {
-      setError('Could not fetch a settled transaction right now.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Could not fetch a settled transaction right now.');
       setLoading(false);
     }
   };
@@ -375,6 +375,7 @@ export default function App() {
             elapsed={liveElapsed}
             isCoinbase={summary.is_coinbase}
             status={status}
+            timeSource={latest?.time_source ?? summary.time_source}
           />
 
           {summary.is_coinbase && <p className="notice">Coinbase transaction.</p>}
@@ -480,7 +481,7 @@ export default function App() {
         <p>
           {healthConfirmed && dataSource === 'demo'
             ? "Demo mode: the probability model is real, but sample transactions are simulated so the app runs without a Bitcoin node."
-            : 'The probability model is real, and transactions are live Bitcoin mainnet data from the mempool.space API.'}
+            : 'The probability model is real, and transactions are live Bitcoin mainnet data from mempool.space or Blockstream.'}
         </p>
       </footer>
     </div>

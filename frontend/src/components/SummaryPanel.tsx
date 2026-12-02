@@ -35,7 +35,7 @@ interface Props {
 
 export function SummaryPanel({ tx, liveConfirmations, explorerLink }: Props) {
   const fee = estimatedFee(tx);
-  const dateMined = tx.blockhash === '' ? 'Mempool (unconfirmed)' : formatUtc(tx.time);
+  const dateMined = tx.blockhash === '' ? 'Mempool (unconfirmed)' : formatUtc(tx.blocktime);
 
   return (
     <div className="right-column">

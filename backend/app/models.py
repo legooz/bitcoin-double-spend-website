@@ -6,7 +6,11 @@ matching TypeScript types on the frontend are hand-mirrored from these.
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from pydantic import BaseModel
+
+TimeSource = Literal["first_seen", "block", "observed"]
 
 
 class TransactionInput(BaseModel):
@@ -29,6 +33,8 @@ class TransactionSummary(BaseModel):
     blocktime: int
     alpha: float
     probability: float
+    # Provenance of `time`, the baseline used for the probability clock.
+    time_source: TimeSource = "block"
     is_coinbase: bool = False
     label: str | None = None
 
@@ -39,6 +45,8 @@ class ProbabilityUpdate(BaseModel):
     confirmations: int
     probability: float
     elapsed_time: float
+    time_source: TimeSource = "block"
+    time_origin: int | None = None
 
 
 class ProbabilityPoint(BaseModel):

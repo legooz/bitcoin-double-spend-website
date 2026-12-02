@@ -83,6 +83,19 @@ in behind it, chosen by config:
 Swapping them is a single environment variable (`DSCAP_DATA_SOURCE`), which is
 what makes the project both a live demo and a real tool.
 
+In `esplora` mode, mempool.space is the primary provider and Blockstream is the
+backup. Unreachable providers are skipped for 60 seconds so subsequent requests
+can use the backup immediately. Both providers use the standard Esplora block
+history endpoint. If neither provider is available, the API returns a clear 503
+response instead of an unhandled server error.
+
+First-seen timestamps and mining-pool shares are optional mempool.space data.
+When a broadcast timestamp is unavailable, the live estimate uses a bounded,
+in-memory observation timestamp and the UI labels that limitation. This clock
+can reset after a server restart or cache expiry. Unavailable mining-pool data
+does not produce a fabricated current-pool preset. Provider URLs and timeouts
+are configurable using the variables in `backend/.env.example`.
+
 ```
 backend/    FastAPI app, probability engine, data sources, tests
 frontend/   React + TypeScript SPA (Vite + Recharts)
