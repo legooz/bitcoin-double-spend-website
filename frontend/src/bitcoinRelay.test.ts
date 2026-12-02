@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { GET } from '../api/bitcoin/[...path]';
+import { GET } from '../api/bitcoin';
 
 const TXID = 'a'.repeat(64);
 const TRANSACTION = {
@@ -39,6 +39,36 @@ describe('Bitcoin API relay', () => {
     expect(response.headers.get('cache-control')).toMatch(/s-maxage=5(?:\D|$)/);
     expect(upstream).toHaveBeenCalledTimes(1);
     expect(upstream.mock.calls[0][0]).toBe('https://mempool.space/api/blocks/tip/height');
+  });
+
+  it.each([
+    '/api/bitcoin?path=blocks%2Ftip%2Fheight',
+    '/api/bitcoin/blocks/tip/height?path=blocks%2Ftip%2Fheight',
+  ])('resolves the validated Vercel rewrite URL %s', async (path) => {
+    upstream.mockResolvedValueOnce(new Response('800001'));
+
+    const response = await GET(new Request(`https://www.bitcoindoublespend.com${path}`));
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe('800001');
+    expect(upstream).toHaveBeenCalledTimes(1);
+    expect(upstream.mock.calls[0][0]).toBe('https://mempool.space/api/blocks/tip/height');
+  });
+
+  it.each([
+    ['/api/bitcoin?path=blocks/tip/height&path=blocks/tip/hash', 400],
+    ['/api/bitcoin?path=blocks/tip/height&url=https://example.com', 400],
+    ['/api/bitcoin/blocks/tip/height?path=blocks/tip/hash', 400],
+    ['/api/bitcoin?path=https://127.0.0.1/private', 404],
+    ['/api/bitcoin?path=blocks%252Ftip%252Fheight', 404],
+    ['/api/bitcoin?path=../private', 404],
+    ['/api/bitcoin?path=', 404],
+    ['/api/bitcoin', 404],
+  ])('rejects ambiguous or unsafe rewritten paths: %s', async (path, status) => {
+    const response = await GET(new Request(`https://www.bitcoindoublespend.com${path}`));
+
+    expect(response.status).toBe(status);
+    expect(upstream).not.toHaveBeenCalled();
   });
 
   it.each([

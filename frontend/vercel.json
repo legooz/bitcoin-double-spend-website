@@ -1,8 +1,14 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "functions": {
-    "api/bitcoin/*.ts": {
+    "api/bitcoin.ts": {
       "maxDuration": 10
     }
-  }
+  },
+  "rewrites": [
+    {
+      "source": "/api/bitcoin/:path*",
+      "destination": "/api/bitcoin?path=:path*"
+    }
+  ]
 }

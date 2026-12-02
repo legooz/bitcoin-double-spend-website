@@ -1,5 +1,5 @@
 // A narrow, read-only Esplora relay for the Bitcoin backend. No client-provided
-// origin, headers, credentials, query parameters, or redirects are forwarded.
+// origin, headers, credentials, upstream queries, or redirects are forwarded.
 const PROVIDERS = ['https://mempool.space/api', 'https://blockstream.info/api'];
 const PREFIX = '/api/bitcoin/';
 const HASH = /^[0-9a-fA-F]{64}$/;
@@ -82,8 +82,22 @@ export async function GET(request: Request): Promise<Response> {
     return errorResponse(405, 'Only GET is supported.', { Allow: 'GET' });
   }
   const url = new URL(request.url);
-  if (url.search) return errorResponse(400, 'Query parameters are not supported.');
-  const path = url.pathname.startsWith(PREFIX) ? url.pathname.slice(PREFIX.length) : '';
+  // Vercel's explicit rewrite binds the captured path to one query parameter.
+  // Accept either the rewritten pathname or the original URL supplied by its
+  // Web Handler. The value never becomes an origin or an upstream query string.
+  const paths = url.searchParams.getAll('path');
+  if ([...url.searchParams.keys()].some((key) => key !== 'path') || paths.length > 1) {
+    return errorResponse(400, 'Query parameters are not supported.');
+  }
+  let path = '';
+  if (url.pathname === PREFIX.slice(0, -1)) {
+    path = paths[0] ?? '';
+  } else if (url.pathname.startsWith(PREFIX)) {
+    path = url.pathname.slice(PREFIX.length);
+    if (paths.length && paths[0] !== path) {
+      return errorResponse(400, 'Conflicting endpoint paths.');
+    }
+  }
   if (!ALLOWED_PATH.test(path)) return errorResponse(404, 'Endpoint not found.');
 
   let missing = 0;
