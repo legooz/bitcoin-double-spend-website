@@ -178,7 +178,11 @@ class EsploraSource:
                 result = parse(response)
             except (httpx.HTTPError, ValueError, TypeError, KeyError) as exc:
                 self._unavailable_until[base] = time.monotonic() + self._cooldown_seconds
-                logger.warning("Bitcoin provider %s unavailable (%s)", urlsplit(base).hostname, type(exc).__name__)
+                status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                logger.warning(
+                    "Bitcoin provider %s unavailable (%s, HTTP %s)",
+                    urlsplit(base).hostname, type(exc).__name__, status if status is not None else "none",
+                )
                 continue
             self._unavailable_until.pop(base, None)
             if not optional:
