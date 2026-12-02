@@ -137,6 +137,7 @@ npm run dev                     # http://localhost:5173
 
 ```bash
 cd backend && source .venv/bin/activate && pytest -q   # math + API
+cd frontend && npm test && npm run lint                 # UI helpers + relay
 cd frontend && npm run build                           # type-check + bundle
 ```
 
@@ -162,9 +163,30 @@ arbitrary transactions by id).
 - **Backend** → any container host (Fly.io, Railway, Render). Set
   `DSCAP_CORS_ORIGINS` to the deployed frontend origin.
 
-The live site runs `DSCAP_DATA_SOURCE=esplora`: real mainnet data through the
-free mempool.space API, no node required. Use `demo` for a deployment with zero
-external dependencies (e.g. an offline or CI environment).
+The live site runs `DSCAP_DATA_SOURCE=esplora`: real mainnet data from public
+mempool.space and Blockstream APIs, no node required. Use `demo` for a deployment
+with zero external dependencies (e.g. an offline or CI environment).
+
+### Public Bitcoin data relay on Vercel
+
+Some hosting networks cannot reliably reach the public providers. The Vercel
+deployment includes a read-only relay at `/api/bitcoin/`. It accepts only the
+Esplora paths this app needs, uses fixed public upstreams with bounded timeouts
+and failover, and briefly caches successful responses. It cannot broadcast
+transactions or forward requests to arbitrary URLs.
+
+Deploy Vercel with `frontend` as the project root, then verify
+`https://www.bitcoindoublespend.com/api/bitcoin/blocks/tip/height`. On Render, set:
+
+```text
+DSCAP_ESPLORA_BASE_URL=https://www.bitcoindoublespend.com/api/bitcoin
+```
+
+The direct Blockstream fallback remains available. Vite's local dev server and
+static-only hosts do not execute the relay; use direct providers locally or
+`vercel dev` to run the function. Optional mempool-specific metadata is skipped
+through the standard Esplora relay. Unconfirmed transactions then explicitly
+label their timing as first observed by this server, not broadcast time.
 
 ## Capstone history
 
